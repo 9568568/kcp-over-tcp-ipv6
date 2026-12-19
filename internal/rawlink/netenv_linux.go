@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -201,13 +202,162 @@ func findInterfaceByIP(want netip.Addr) (*net.Interface, error) {
 	return nil, fmt.Errorf("no interface has IP %s; specify interface in config", want)
 }
 
+// --- ip(8) based discovery (Android policy routing fallback) ---
+// Android keeps per-network routing tables, so /proc/net/route often has no
+// default route. `ip route get` (toybox /system/bin/ip on Android, iproute2
+// on Linux) asks the kernel directly and works on both.
+
+type ipRouteResult struct {
+	dev string
+	src netip.Addr
+	via netip.Addr // invalid when directly connected
+}
+
+func parseIPRouteGet(out string) (ipRouteResult, error) {
+	var r ipRouteResult
+	fields := strings.Fields(out)
+	for i := 0; i < len(fields); i++ {
+		switch fields[i] {
+		case "dev":
+			if i+1 < len(fields) {
+				r.dev = fields[i+1]
+				i++
+			}
+		case "src":
+			if i+1 < len(fields) {
+				if a, err := netip.ParseAddr(fields[i+1]); err == nil {
+					r.src = a.Unmap()
+				}
+				i++
+			}
+		case "via":
+			if i+1 < len(fields) {
+				if a, err := netip.ParseAddr(fields[i+1]); err == nil {
+					r.via = a.Unmap()
+				}
+				i++
+			}
+		}
+	}
+	if r.dev == "" {
+		return r, fmt.Errorf("no dev in ip route get output %q", strings.TrimSpace(out))
+	}
+	return r, nil
+}
+
+func parseIPNeigh(out string, want netip.Addr) ([6]byte, bool) {
+	var mac [6]byte
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if a, err := netip.ParseAddr(fields[0]); err != nil || a.Unmap() != want {
+			continue
+		}
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == "lladdr" {
+				if parsed, err := net.ParseMAC(fields[i+1]); err == nil && len(parsed) == 6 {
+					copy(mac[:], parsed)
+					return mac, true
+				}
+			}
+		}
+	}
+	return mac, false
+}
+
+func runIP(args ...string) (string, error) {
+	for _, bin := range []string{"/system/bin/ip", "ip"} {
+		out, err := exec.Command(bin, args...).CombinedOutput()
+		if err == nil {
+			return string(out), nil
+		}
+		if bin == "ip" {
+			return "", fmt.Errorf("%s %s: %w: %s", bin, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+	return "", errors.New("ip command not found")
+}
+
+// Indirected for tests.
+var ipRouteGetFn = ipRouteGet
+var ipNeighMACFn = ipNeighMAC
+
+// ipFamilyFlag returns the explicit address-family flag for ip(8). The family
+// must strictly follow the server literal: without -4, Android toybox ip on a
+// NAT64/CLAT network can answer an IPv4 query with an IPv6 src/via, which
+// would silently move the raw-frame endpoint to the wrong family.
+func ipFamilyFlag(target netip.Addr) string {
+	if target.Is6() {
+		return "-6"
+	}
+	return "-4"
+}
+
+func ipRouteGet(target netip.Addr) (ipRouteResult, error) {
+	args := []string{ipFamilyFlag(target), "route", "get", target.String()}
+	out, err := runIP(args...)
+	if err != nil {
+		return ipRouteResult{}, err
+	}
+	return parseIPRouteGet(out)
+}
+
+func ipNeighMAC(nextHop netip.Addr, ifaceName string) ([6]byte, bool) {
+	args := []string{ipFamilyFlag(nextHop), "neigh", "show"}
+	if ifaceName != "" {
+		args = append(args, "dev", ifaceName)
+	}
+	out, err := runIP(args...)
+	if err != nil {
+		return [6]byte{}, false
+	}
+	return parseIPNeigh(out, nextHop)
+}
+
+// checkRouteFamily rejects route results whose src/via family differs from the
+// target family (NAT64/CLAT synthesized answers). The raw-frame endpoint must
+// stay in the server literal's family.
+func checkRouteFamily(target netip.Addr, rr ipRouteResult) error {
+	if rr.src.IsValid() && rr.src.Is6() != target.Is6() {
+		return fmt.Errorf("ip route get %s returned src %s of the wrong address family (NAT64/CLAT?); %s", target, rr.src, manualHint)
+	}
+	if rr.via.IsValid() && rr.via.Is6() != target.Is6() {
+		return fmt.Errorf("ip route get %s returned via %s of the wrong address family (NAT64/CLAT?); %s", target, rr.via, manualHint)
+	}
+	return nil
+}
+
+const manualHint = "manual fill: interface/local_ip from `ip route get <server>` (dev/src), gateway_mac from `ip neigh` (lladdr of the via/next-hop)"
+
 // discoverNetEnvIPv6 builds NetEnv from manual overrides only. IPv6 route and
 // neighbor (ND) auto-discovery is intentionally not implemented: the client
 // path requires interface + local_ip + gateway_mac, the server path
 // (targetIP invalid) requires local_ip and optionally interface/gateway_mac.
 func discoverNetEnvIPv6(targetIP netip.Addr, ifaceOverride, localIPOverride, gatewayMACOverride string) (*NetEnv, error) {
+	// Fill missing pieces via `ip -6 route get` + `ip -6 neigh` (Android/Linux).
+	if targetIP.IsValid() && (ifaceOverride == "" || localIPOverride == "" || gatewayMACOverride == "") {
+		if rr, err := ipRouteGetFn(targetIP); err == nil && checkRouteFamily(targetIP, rr) == nil {
+			if ifaceOverride == "" {
+				ifaceOverride = rr.dev
+			}
+			if localIPOverride == "" && rr.src.IsValid() {
+				localIPOverride = rr.src.String()
+			}
+			if gatewayMACOverride == "" {
+				nextHop := rr.via
+				if !nextHop.IsValid() {
+					nextHop = targetIP
+				}
+				if mac, ok := ipNeighMACFn(nextHop, rr.dev); ok {
+					gatewayMACOverride = net.HardwareAddr(mac[:]).String()
+				}
+			}
+		}
+	}
 	if localIPOverride == "" {
-		return nil, errors.New("IPv6 requires local_ip in config (no IPv6 auto-discovery)")
+		return nil, fmt.Errorf("IPv6 requires local_ip in config (auto-discovery failed); %s", manualHint)
 	}
 	localIP, err := parseOverrideIP(localIPOverride)
 	if err != nil {
@@ -225,7 +375,7 @@ func discoverNetEnvIPv6(targetIP netip.Addr, ifaceOverride, localIPOverride, gat
 			missing = append(missing, "gateway_mac")
 		}
 		if len(missing) > 0 {
-			return nil, fmt.Errorf("IPv6 client requires manual %s in config (no IPv6 route/ND auto-discovery)", strings.Join(missing, " and "))
+			return nil, fmt.Errorf("IPv6 client requires manual %s in config (auto-discovery failed); %s", strings.Join(missing, " and "), manualHint)
 		}
 	}
 	var iface *net.Interface
@@ -272,13 +422,31 @@ func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gateway
 
 	var routeIface string
 	var nextHop [4]byte
+	var routeSrc netip.Addr
 	needGateway := targetIP.IsValid()
 	target4 := targetIP.As4()
 	if needGateway {
 		var err error
 		routeIface, nextHop, err = lookupRouteLinux(target4)
-		if err != nil && (ifaceOverride == "" || gatewayMACOverride == "") {
-			return nil, fmt.Errorf("route discovery failed: %w", err)
+		if err != nil {
+			// Android policy routing: /proc/net/route may lack a default
+			// route; ask the kernel via `ip route get`.
+			rr, rerr := ipRouteGetFn(targetIP)
+			if rerr == nil {
+				rerr = checkRouteFamily(targetIP, rr)
+			}
+			if rerr == nil {
+				routeIface = rr.dev
+				routeSrc = rr.src
+				nh := rr.via
+				if !nh.IsValid() {
+					nh = targetIP
+				}
+				nextHop = nh.As4()
+				err = nil
+			} else if ifaceOverride == "" || gatewayMACOverride == "" {
+				return nil, fmt.Errorf("route discovery failed: %w (ip route get: %v); %s", err, rerr, manualHint)
+			}
 		}
 		env.GatewayIP = netip.AddrFrom4(nextHop)
 	} else if ifaceOverride == "" && localIPOverride == "" {
@@ -330,6 +498,8 @@ func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gateway
 	}
 	if hasLocalIPOverride && localIPOverrideVal != ([4]byte{}) {
 		env.LocalIP = netip.AddrFrom4(localIPOverrideVal)
+	} else if routeSrc.IsValid() && routeSrc.Is4() {
+		env.LocalIP = routeSrc
 	} else {
 		ip, err := interfaceIPv4(iface)
 		if err != nil {
@@ -367,7 +537,10 @@ func DiscoverNetEnv(targetIP netip.Addr, ifaceOverride, localIPOverride, gateway
 			}
 		}
 		if !ok {
-			return nil, fmt.Errorf("could not resolve MAC for next-hop %s on %s; set gateway_mac manually", env.GatewayIP, env.InterfaceName)
+			mac, ok = ipNeighMACFn(env.GatewayIP, env.InterfaceName)
+		}
+		if !ok {
+			return nil, fmt.Errorf("could not resolve MAC for next-hop %s on %s; set gateway_mac manually (%s)", env.GatewayIP, env.InterfaceName, manualHint)
 		}
 		env.GatewayMAC = mac
 	}

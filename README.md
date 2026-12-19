@@ -42,6 +42,14 @@ gateway_mac: "00:00:17:04:bb:23"   # 本机默认网关的 MAC
 
 纯 IPv6 VPS（euserv LXC，入向 UDP 被宿主机过滤）作服务端，另一台公网 IPv6 机器作客户端，RTT 约 165ms：握手与隧道正常，单流下载约 32–34 Mbps、上传约 23 Mbps，HTTPS TTFB 0.41–0.47s。证明 FakeTCP（TCP 形态）可绕过入向 UDP 过滤。单元/集成测试新增 5 个 IPv6 测试文件；全量 `go test ./...` 14 包通过，3 包失败与未改上游一致（本机 UDP 回环环境问题，非改造回归）。
 
+## Android 客户端（root，2026-12-20）
+
+`android/` 目录是真 FakeTCP 安卓客户端（必须 root：AF_PACKET 原始发包 + iptables 抑制 RST，非 root 做不到）：Java 单 Activity + VpnService + hev-socks5-tunnel tun2socks，core 以 `GOOS=android GOARCH=arm64` 交叉编译打包进 APK assets、su 拉起。当前 v0.1.4，实机（Redmi marble / Android 13 / Magisk）验证中：WiFi 路径优先，移动数据 rmnet 若为 raw-IP 形态仍需适配。
+
+core 的 Android 适配（本轮同步）：firewall 把 `android` 当 linux 处理、走 iptables/ip6tables（失败降级 WARNING 并明说 RST 抑制未生效）；netenv 在 `/proc/net/route` 无默认路由（安卓策略路由）时改用 `ip route get`/`ip neigh` 自动发现，且按 server 字面量地址族显式带 `-4`/`-6`，src/via 族不符（NAT64/CLAT 合成地址）直接报错不静默换族；启动日志标注 `family=IPv4/IPv6`。构建方法与二进制来源见 [android/README.md](android/README.md)（APK、core 二进制、AAR、签名文件不随仓库分发）。
+
+服务端双栈现状：同一台机器可双实例并存——IPv4 实例与 IPv6 实例各监听同端口（如 40443）、同 PSK；注意 nft 表名写死 `kcp_over_tcp`，双实例时只让一方开 `--auto-firewall`（inet 表规则按端口匹配、天然双栈），另一方关 auto-firewall，避免互相清表；停掉开防火墙的一方，另一方的 RST 抑制随之消失。
+
 ## 已知限制
 
 - 无 IPv6 扩展头/分片支持（Next Header 必须直达 TCP），路径 MTU 按 1500 假设；MTU 更小时手动调小 `kcp.mtu`。

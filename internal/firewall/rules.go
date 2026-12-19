@@ -25,6 +25,10 @@ func DefaultBackend(osName string) string {
 		return "netsh"
 	case "darwin":
 		return "pf"
+	case "linux", "android":
+		// Android has no nft binary in practice; iptables/ip6tables
+		// (/system/bin) is the only usable backend.
+		return "iptables"
 	default:
 		return "iptables"
 	}
@@ -74,7 +78,8 @@ func RenderRules(osName, mode, serverIP string, serverPort uint16, backend strin
 	}
 
 	switch osName {
-	case "linux":
+	case "linux", "android":
+		// Android is Linux for firewall purposes (iptables backend).
 		return renderLinuxRules(mode, serverIP, serverPort, backend)
 	case "windows":
 		if mode != "client" {
@@ -371,7 +376,7 @@ func defaultExec(osName string) func(string) error {
 		if strings.EqualFold(osName, "windows") {
 			c = exec.Command("cmd", "/C", cmdStr)
 		} else {
-			c = exec.Command("sh", "-c", `PATH="/usr/sbin:/sbin:$PATH" `+cmdStr)
+			c = exec.Command("sh", "-c", `PATH="/usr/sbin:/sbin:/system/bin:/system/xbin:$PATH" `+cmdStr)
 		}
 		out, err := c.CombinedOutput()
 		if err != nil {

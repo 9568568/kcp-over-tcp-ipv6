@@ -245,11 +245,11 @@ func setupServerFirewall(listenIP netip.Addr, port uint16, autoFW bool, backend 
 	}
 	mgr, err := firewall.NewManager(runtime.GOOS, "server", listenIP.String(), port, backend, nil)
 	if err != nil {
-		logger.Printf("firewall manager init failed: %v", err)
+		logger.Printf("WARNING: firewall manager init failed: %v -- RST suppression NOT active, kernel RSTs may break the tunnel", err)
 		return func() {}
 	}
 	if err := mgr.Apply(); err != nil {
-		logger.Printf("apply --auto-firewall failed: %v", err)
+		logger.Printf("WARNING: apply --auto-firewall failed: %v -- RST suppression NOT active, kernel RSTs may break the tunnel", err)
 		return func() {}
 	}
 	logger.Println("applied --auto-firewall RST-suppression rules")
@@ -274,11 +274,11 @@ func setupClientFirewall(targets []firewall.Target, autoFW bool, backend string,
 	}
 	mgr, err := firewall.NewMultiClientManager(runtime.GOOS, targets, backend, nil)
 	if err != nil {
-		logger.Printf("firewall manager init failed: %v", err)
+		logger.Printf("WARNING: firewall manager init failed: %v -- RST suppression NOT active, kernel RSTs may break the tunnel", err)
 		return func() {}
 	}
 	if err := mgr.Apply(); err != nil {
-		logger.Printf("apply --auto-firewall failed: %v", err)
+		logger.Printf("WARNING: apply --auto-firewall failed: %v -- RST suppression NOT active, kernel RSTs may break the tunnel", err)
 		return func() {}
 	}
 	logger.Printf("applied --auto-firewall RST-suppression rules for %d endpoint(s)", len(targets))
@@ -420,9 +420,13 @@ func runClient(ctx context.Context, cfg *config.Config, autoFW bool, fwBackend s
 		serverPort := item.serverPort
 		mux := epMux[ep.Name]
 
-		logger.Printf("[%s] client iface=%s local=%s (%s) gw_mac=%s server=%s:%d",
+		family := "IPv4"
+		if serverIP.Is6() {
+			family = "IPv6"
+		}
+		logger.Printf("[%s] client iface=%s local=%s (%s) gw_mac=%s server=%s:%d family=%s",
 			ep.Name, env.InterfaceName, env.LocalIP, net.HardwareAddr(env.LocalMAC[:]),
-			net.HardwareAddr(env.GatewayMAC[:]), serverIP, serverPort)
+			net.HardwareAddr(env.GatewayMAC[:]), serverIP, serverPort, family)
 
 		hooks := faketcp.Hooks{
 			OnTx:       counters.AddTx,

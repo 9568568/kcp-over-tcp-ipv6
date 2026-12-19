@@ -1,0 +1,31 @@
+# 18519 IPv6 模板：PSK 填与服务端一致的值；IPv6 客户端必须手动填 interface/local_ip/gateway_mac
+mode: client
+psk: "CHANGE_ME"
+cipher: aes-128-gcm
+server_addr: "[2a02:180:6:1::348c]:40444"
+interface: ""
+local_ip: ""
+gateway_mac: ""
+verify_checksum: true
+keepalive_interval: 20s
+conn_num: 3
+stripe_conns: 3
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  alpn: ["h2", "http/1.1"]
+  fingerprint: chrome
+kcp:
+  mode: brutal
+  mtu: 1350
+  sndwnd: 4096
+  rcvwnd: 4096
+  data_shards: 10
+  parity_shards: 3
+  auto_fec: true
+  bandwidth_mbps: 250
+  auto_tune: true
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
+socks5:
+  listen: "127.0.0.1:11081"

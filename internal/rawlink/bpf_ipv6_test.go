@@ -4,6 +4,7 @@ package rawlink
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -147,6 +148,11 @@ func TestDiscoverNetEnvIPv6ManualOverride(t *testing.T) {
 }
 
 func TestDiscoverNetEnvIPv6MissingOverrides(t *testing.T) {
+	// Auto-discovery must not fill the gaps in this test.
+	oldRoute, oldNeigh := ipRouteGetFn, ipNeighMACFn
+	ipRouteGetFn = func(netip.Addr) (ipRouteResult, error) { return ipRouteResult{}, errors.New("stubbed") }
+	ipNeighMACFn = func(netip.Addr, string) ([6]byte, bool) { return [6]byte{}, false }
+	defer func() { ipRouteGetFn, ipNeighMACFn = oldRoute, oldNeigh }()
 	iface := pickUpInterface(t)
 	target := netip.MustParseAddr("2a02:180:6:1::348c")
 	for _, tc := range []struct {
