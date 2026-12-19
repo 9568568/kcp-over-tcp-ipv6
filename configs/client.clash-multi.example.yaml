@@ -1,0 +1,47 @@
+# Multi-Endpoint OpenClash Gateway Example (VLESS + Auto Proxy-Provider)
+mode: client
+psk: "change-this-to-a-strong-random-pre-shared-key"
+cipher: aes-256-gcm
+conn_num: 3
+# Bond 3 parallel KCP sessions per TCP stream for 2x+ single-thread speed on high-loss links (override per-endpoint with stripe_conns: 1 for low-loss nodes)
+stripe_conns: 3
+
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  alpn: ["h2", "http/1.1"]
+  fingerprint: chrome
+
+kcp:
+  mode: brutal
+  mtu: 1350
+  sndwnd: 4096
+  rcvwnd: 4096
+  data_shards: 10
+  parity_shards: 3
+  bandwidth_mbps: 250
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
+
+# Serve OpenClash proxy-providers YAML at http://<public_host>:18080/proxies.yaml
+clash_provider:
+  listen: "0.0.0.0:18080"
+  public_host: "192.168.1.4"
+
+endpoints:
+  - name: "node-a-faketcp-vless"
+    server_addr: "203.0.113.10:40443"
+    vless:
+      listen: "0.0.0.0:10811"
+      uuid: "11111111-2222-3333-4444-555555555555"
+    # Optional per-node local HTTP/HTTPS proxy (distinct port per node)
+    http:
+      listen: "127.0.0.1:10821"
+
+  - name: "node-b-faketcp-vless"
+    server_addr: "203.0.113.11:40443"
+    vless:
+      listen: "0.0.0.0:10812"
+      uuid: "11111111-2222-3333-4444-555555555555"
+    http:
+      listen: "127.0.0.1:10822"

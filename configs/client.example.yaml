@@ -1,0 +1,64 @@
+# KCP-over-FakeTCP Client Configuration Example
+mode: client
+psk: "change-this-to-a-strong-random-pre-shared-key"
+
+# AEAD cipher: "aes-128-gcm" (fastest on AES-NI CPUs), "aes-256-gcm" (default), or "chacha20-poly1305"
+cipher: aes-256-gcm
+
+# Server IPv4 address and Fake-TCP port
+server_addr: "203.0.113.10:443"
+
+# Optional manual overrides (leave empty for automatic route/ARP discovery)
+interface: ""
+local_ip: ""
+gateway_mac: ""
+
+# Verify incoming IPv4/TCP checksums (set false only when testing NIC checksum offload quirks)
+verify_checksum: true
+
+# NAT keepalive interval, tunnel pool size, and optional single-stream multi-pipe striping
+keepalive_interval: 20s
+conn_num: 3
+# Bond N parallel KCP sessions into a single TCP stream (2-8) to eliminate HoL stalls on high-loss links.
+# Use 1 (or omit) on low-loss links; 3 is recommended for high-loss evening-peak WAN links.
+stripe_conns: 3
+
+# Xray-style TLS 1.3 camouflage (ClientHello with SNI/ALPN/KeyShare + SessionID auth + TLS AppData records)
+tls:
+  enabled: true
+  sni: "www.microsoft.com"
+  alpn: ["h2", "http/1.1"]
+  # Browser fingerprint preset: chrome (default), firefox, safari
+  fingerprint: chrome
+
+kcp:
+  # Preset: brutal (recommended), fast3, fast2 (default), fast, normal
+  mode: brutal
+  # Must fit Ethernet 1500B MTU minus IPv4(20)+TCP(20)+AEAD(25)=1435B (<=1427B with FEC)
+  mtu: 1350
+  sndwnd: 4096
+  rcvwnd: 4096
+  # Reed-Solomon FEC (0/0 disables FEC; auto_fec defaults to true and prunes unused parity shards under low loss)
+  data_shards: 10
+  parity_shards: 3
+  auto_fec: true
+  # Brutal target goodput in Mbps (shared per remote IP across striped pipes; 0 disables wire pacing)
+  bandwidth_mbps: 250
+  # Hybrid BBR/Brutal auto-tuning (default true in brutal mode): probes upward from bandwidth_mbps up to max_bandwidth_mbps
+  # on clean high-BDP routes and backs off monotonically at policer knees; set false to pin bandwidth_mbps
+  auto_tune: true
+  # max_bandwidth_mbps: 1000   # optional auto_tune probe ceiling (negotiated with the peer as min(server, client))
+  brutal_max_loss: 0.50
+  brutal_burst_kb: 48
+
+socks5:
+  listen: "127.0.0.1:1080"
+  # Optional RFC 1929 authentication (leave both empty for no-auth)
+  username: ""
+  password: ""
+
+# Optional local HTTP/HTTPS (CONNECT) proxy inbound
+# http:
+#   listen: "127.0.0.1:10821"
+#   username: ""
+#   password: ""

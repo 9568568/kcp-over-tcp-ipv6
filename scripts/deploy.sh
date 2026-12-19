@@ -1,0 +1,685 @@
+#!/usr/bin/env bash
+# KCP-over-FakeTCP One-Click Deployment Script (Linux systemd)
+# License: GNU AGPLv3
+set -euo pipefail
+
+export PATH="/usr/local/go/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:$PATH"
+
+INSTALL_BIN="/usr/local/bin/kcp-over-tcp"
+CONFIG_DIR="/etc/kcp-over-tcp"
+SERVER_UNIT="/etc/systemd/system/kcp-over-tcp-server.service"
+CLIENT_UNIT="/etc/systemd/system/kcp-over-tcp-client.service"
+
+# Defaults
+ACTION=""
+PORT="40443"
+LISTEN_IP=""
+SERVER_ADDR=""
+PSK=""
+CIPHER="aes-256-gcm"
+TLS_ENABLED="true"
+SNI="www.microsoft.com"
+FINGERPRINT="chrome"
+KCP_MODE="brutal"
+MTU="1350"
+WND="4096"
+WND_SET="false"
+FEC="10/3"
+BANDWIDTH_MBPS="250"
+BANDWIDTH_SET="false"
+AUTO_BANDWIDTH="false"
+BENCH_DETAILED="false"
+SKIP_BENCH="false"
+BRUTAL_MAX_LOSS="0.50"
+BRUTAL_BURST_KB="48"
+RECOMMENDED_STRIPE="3"
+STRIPE_CONNS="3"
+STRIPE_SET="false"
+VLESS_PORT="10811"
+VLESS_UUID=""
+SOCKS5_PORT=""
+HTTP_PORT=""
+CLASH_PORT="18080"
+PUBLIC_HOST=""
+FW_BACKEND="auto"
+BINARY_PATH=""
+NO_CGO="false"
+NON_INTERACTIVE="false"
+NODE_NAME="kcp-faketcp-vless"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+info()  { echo -e "${CYAN}[INFO]${NC}  $*"; }
+ok()    { echo -e "${GREEN}[OK]${NC}    $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
+fatal() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+KCP-over-FakeTCP One-Click Deployment Script (Linux)
+
+Usage:
+  sudo ./scripts/deploy.sh <server|client|bench|status|uninstall> [options]
+
+Commands:
+  server      Install & start KCP-over-FakeTCP systemd server
+  client      Install & start KCP-over-FakeTCP systemd client (VLESS/SOCKS5 + OpenClash provider)
+  bench       Run integrated bandwidth sizing & single-thread speed test (delegates to bench-bandwidth.sh)
+  status      Show running services, firewall table, and OpenClash provider preview
+  uninstall   Stop services, clean firewall rules, and remove binaries/configs
+
+Common Options:
+  --psk <secret>             Pre-shared key (server auto-generates if omitted)
+  --cipher <name>            aes-256-gcm (default) | chacha20-poly1305
+  --sni <domain>             Spoofed TLS 1.3 SNI (default: www.microsoft.com)
+  --fingerprint <fp>         chrome (default) | firefox | safari
+  --no-tls                   Disable TLS 1.3 camouflage (use compact native framing)
+  --kcp-mode <mode>          brutal (default) | fast3 | fast2 | fast | normal
+  --mtu <bytes>              KCP MTU (default: 1350)
+  --wnd <packets>            KCP SndWnd/RcvWnd (default: 4096)
+  --fec <data/parity>        Reed-Solomon FEC shards, e.g. 10/3 (default) or 0/0 to disable
+  --bandwidth-mbps <mbps>    Brutal target bandwidth Mbps (alias: --bandwidth; default: 250, auto=test, 0=off)
+  --auto-bandwidth           Run lightweight upload test during server deploy to auto-size bandwidth_mbps
+  --bench-detailed           With --auto-bandwidth, run extended sustained/speedtest verification
+  --no-bench                 Skip interactive bandwidth test prompt (use default 250 Mbps, 0 test traffic)
+  --stripe-conns <N>         Client single-stream multi-pipe count (alias: --stripe; default: 3, 1=off)
+  --fw-backend <backend>     auto (default) | nftables | iptables
+  --binary <path>            Use a pre-built kcp-over-tcp binary instead of building from source
+  --no-cgo                   Build pure-Go zero-CGO AF_PACKET binary instead of fastcgo+libpcap
+  --non-interactive          Fail instead of prompting for missing required options
+
+Server Options:
+  --listen-ip <ipv4>         Server public IPv4 to bind (auto-detected if omitted)
+  --port <port>              Fake-TCP listen port (default: 40443)
+
+Client Options:
+  --server <ip:port>         Remote Fake-TCP server IPv4:Port (required for client)
+  --name <node-name>         OpenClash proxy node name (default: kcp-faketcp-vless)
+  --vless-port <port>        VLESS inbound listen port (default: 10811; set "" to disable)
+  --uuid <uuid>              VLESS UUID (auto-generated if omitted)
+  --socks5-port <port>       Optional SOCKS5 inbound listen port (e.g. 1080)
+  --http-port <port>         Optional local HTTP/HTTPS proxy inbound listen port (e.g. 10821)
+  --clash-port <port>        OpenClash proxy-provider HTTP port (default: 18080; "" to disable)
+  --public-host <ipv4>       LAN/host IP advertised in OpenClash YAML (auto-detected if omitted)
+
+Examples:
+  # 1. Deploy server with automatic lightweight bandwidth sizing (~3-43 MiB)
+  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --auto-bandwidth
+
+  # 2. Deploy server using safe 250 Mbps default (zero test traffic)
+  sudo ./scripts/deploy.sh server --port 40443 --sni www.microsoft.com --fec 10/3 --no-bench
+
+  # 3. Run standalone bandwidth test (server / probe / sweep)
+  ./scripts/deploy.sh bench server --fec 10/3
+
+  # 4. Deploy client / OpenClash gateway
+  sudo ./scripts/deploy.sh client --server 203.0.113.10:40443 --psk "<YOUR_PSK>" --vless-port 10811 --clash-port 18080
+
+  # 5. Uninstall cleanly
+  sudo ./scripts/deploy.sh uninstall
+EOF
+}
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        fatal "This script must be run as root (use sudo)."
+    fi
+}
+
+gen_psk() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 24
+    else
+        od -An -tx1 -N24 /dev/urandom | tr -d ' \n'
+    fi
+}
+
+gen_uuid() {
+    if [ -r /proc/sys/kernel/random/uuid ]; then
+        cat /proc/sys/kernel/random/uuid
+    elif command -v uuidgen >/dev/null 2>&1; then
+        uuidgen | tr '[:upper:]' '[:lower:]'
+    else
+        python3 -c 'import uuid; print(uuid.uuid4())'
+    fi
+}
+
+detect_local_ipv4() {
+    ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true
+}
+
+detect_fw_backend() {
+    if [ "$FW_BACKEND" != "auto" ]; then
+        echo "$FW_BACKEND"
+        return
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        echo "nftables"
+    elif command -v iptables >/dev/null 2>&1; then
+        echo "iptables"
+    else
+        fatal "Neither nftables nor iptables found. Install nftables or iptables first."
+    fi
+}
+
+install_pkg_deps() {
+    local need_dev="$1"
+    if command -v apt-get >/dev/null 2>&1; then
+        info "Installing runtime dependencies via apt-get..."
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        local pkgs=("nftables")
+        if [ "$NO_CGO" = "false" ]; then
+            if [ "$need_dev" = "true" ]; then
+                pkgs+=("libpcap-dev" "gcc")
+            else
+                if apt-cache show libpcap0.8t64 >/dev/null 2>&1; then
+                    pkgs+=("libpcap0.8t64")
+                else
+                    pkgs+=("libpcap0.8")
+                fi
+            fi
+        fi
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"
+    elif command -v dnf >/dev/null 2>&1; then
+        local pkgs=("nftables")
+        [ "$NO_CGO" = "false" ] && { [ "$need_dev" = "true" ] && pkgs+=("libpcap-devel" "gcc") || pkgs+=("libpcap"); }
+        dnf install -y -q "${pkgs[@]}"
+    elif command -v yum >/dev/null 2>&1; then
+        local pkgs=("iptables")
+        [ "$NO_CGO" = "false" ] && { [ "$need_dev" = "true" ] && pkgs+=("libpcap-devel" "gcc") || pkgs+=("libpcap"); }
+        yum install -y -q "${pkgs[@]}"
+    else
+        warn "Unknown package manager; ensure libpcap and nftables/iptables are installed."
+    fi
+}
+
+install_binary() {
+    local script_dir repo_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    repo_dir="$(cd "$script_dir/.." && pwd)"
+
+    if [ -n "$BINARY_PATH" ]; then
+        [ -f "$BINARY_PATH" ] || fatal "Binary not found: $BINARY_PATH"
+        install_pkg_deps "false"
+        install -m 0755 "$BINARY_PATH" "$INSTALL_BIN"
+        ok "Installed pre-built binary to $INSTALL_BIN"
+        return
+    fi
+
+    # Auto-detect pre-built binaries inside an extracted GitHub Release archive.
+    if [ "$NO_CGO" = "true" ] && [ -f "$repo_dir/kcp-over-tcp-static" ]; then
+        install_pkg_deps "false"
+        install -m 0755 "$repo_dir/kcp-over-tcp-static" "$INSTALL_BIN"
+        ok "Installed bundled pure-Go static binary ($repo_dir/kcp-over-tcp-static) to $INSTALL_BIN"
+        return
+    fi
+    if [ "$NO_CGO" = "false" ] && [ -f "$repo_dir/kcp-over-tcp-fastcgo" ]; then
+        install_pkg_deps "false"
+        install -m 0755 "$repo_dir/kcp-over-tcp-fastcgo" "$INSTALL_BIN"
+        ok "Installed bundled fastcgo binary ($repo_dir/kcp-over-tcp-fastcgo) to $INSTALL_BIN"
+        return
+    fi
+    if [ -f "$repo_dir/kcp-over-tcp-static" ]; then
+        NO_CGO="true"
+        install_pkg_deps "false"
+        install -m 0755 "$repo_dir/kcp-over-tcp-static" "$INSTALL_BIN"
+        ok "Installed bundled pure-Go static binary ($repo_dir/kcp-over-tcp-static) to $INSTALL_BIN"
+        return
+    fi
+
+    if [ -f "$repo_dir/go.mod" ] && command -v go >/dev/null 2>&1; then
+        install_pkg_deps "true"
+        info "Building kcp-over-tcp from source ($repo_dir)..."
+        if [ "$NO_CGO" = "true" ]; then
+            (cd "$repo_dir" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_BIN" ./cmd/kcp-over-tcp)
+            ok "Built pure-Go AF_PACKET binary at $INSTALL_BIN"
+        else
+            (cd "$repo_dir" && CGO_ENABLED=1 go build -tags pcap -trimpath -ldflags="-s -w" -o "$INSTALL_BIN" ./cmd/kcp-over-tcp)
+            ok "Built fastcgo + libpcap binary at $INSTALL_BIN"
+        fi
+        chmod 0755 "$INSTALL_BIN"
+        return
+    fi
+
+    if [ -x "$INSTALL_BIN" ]; then
+        install_pkg_deps "false"
+        ok "Using existing binary at $INSTALL_BIN"
+        return
+    fi
+
+    fatal "No binary found and Go source/toolchain unavailable. Pass --binary <path-to-kcp-over-tcp> or run inside the repository with Go installed."
+}
+
+parse_fec() {
+    DATA_SHARDS="${FEC%%/*}"
+    PARITY_SHARDS="${FEC##*/}"
+    if ! [[ "$DATA_SHARDS" =~ ^[0-9]+$ ]] || ! [[ "$PARITY_SHARDS" =~ ^[0-9]+$ ]]; then
+        fatal "Invalid --fec format '$FEC' (expected e.g. 10/3 or 0/0)"
+    fi
+}
+
+find_bench_script() {
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [ -f "$script_dir/bench-bandwidth.sh" ]; then
+        echo "$script_dir/bench-bandwidth.sh"
+        return 0
+    fi
+    return 1
+}
+
+maybe_bench_server_bandwidth() {
+    local bench_script
+    if ! bench_script="$(find_bench_script)"; then
+        if [ "$AUTO_BANDWIDTH" = "true" ]; then
+            warn "bench-bandwidth.sh not found next to deploy.sh; falling back to default bandwidth_mbps=${BANDWIDTH_MBPS}."
+        fi
+        return 0
+    fi
+
+    local run_test="false"
+    if [ "$AUTO_BANDWIDTH" = "true" ]; then
+        run_test="true"
+    elif [ "$BANDWIDTH_SET" != "true" ] && [ "$SKIP_BENCH" != "true" ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
+        echo ""
+        read -rp "Run lightweight upload bandwidth test (~3-43 MiB) to auto-configure bandwidth_mbps? [y/N] (Enter to skip, default ${BANDWIDTH_MBPS} Mbps): " ans
+        case "${ans:-N}" in
+            [yY]|[yY][eE][sS]) run_test="true" ;;
+            *) info "Skipped bandwidth test (using default bandwidth_mbps=${BANDWIDTH_MBPS})." ;;
+        esac
+    fi
+
+    if [ "$run_test" != "true" ]; then
+        return 0
+    fi
+
+    local tmp_env="/tmp/.kcp_deploy_bench_$$.env"
+    rm -f "$tmp_env"
+    local args=("server" "--fec" "${FEC}" "--out-env" "$tmp_env")
+    if [ "$BENCH_DETAILED" = "true" ]; then
+        args+=("--detailed")
+    fi
+
+    info "Running integrated bandwidth sizing test..."
+    if bash "$bench_script" "${args[@]}" && [ -f "$tmp_env" ]; then
+        # shellcheck disable=SC1090
+        source "$tmp_env"
+        if [ "${BENCH_LARGE_GAP:-0}" = "1" ] && [ "$BENCH_DETAILED" != "true" ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
+            echo ""
+            read -rp "Large burst/steady variance detected. Run detailed verification (~90 MiB / speedtest)? [y/N]: " dans
+            case "${dans:-N}" in
+                [yY]|[yY][eE][sS])
+                    rm -f "$tmp_env"
+                    if bash "$bench_script" server --fec "${FEC}" --detailed --out-env "$tmp_env" && [ -f "$tmp_env" ]; then
+                        # shellcheck disable=SC1090
+                        source "$tmp_env"
+                    fi
+                    ;;
+            esac
+        fi
+        if [[ "${BENCH_REC_BW:-}" =~ ^[0-9]+$ ]]; then
+            BANDWIDTH_MBPS="${BENCH_REC_BW}"
+            RECOMMENDED_STRIPE="${BENCH_REC_STRIPE:-3}"
+            BRUTAL_MAX_LOSS="${BENCH_REC_MAX_LOSS:-0.50}"
+            BRUTAL_BURST_KB="${BENCH_REC_BURST_KB:-48}"
+            if [ "$WND_SET" != "true" ] && [[ "${BENCH_REC_WND:-}" =~ ^[0-9]+$ ]]; then
+                WND="${BENCH_REC_WND}"
+            fi
+            ok "Applied auto-detected parameters: bandwidth_mbps=${BANDWIDTH_MBPS}, wnd=${WND}, max_loss=${BRUTAL_MAX_LOSS}, burst=${BRUTAL_BURST_KB}KB (recommended client --stripe ${RECOMMENDED_STRIPE})"
+        fi
+    else
+        warn "Bandwidth test did not complete; keeping bandwidth_mbps=${BANDWIDTH_MBPS}."
+    fi
+    rm -f "$tmp_env"
+}
+
+deploy_server() {
+    require_root
+    parse_fec
+    maybe_bench_server_bandwidth
+    install_binary
+    local fw
+    fw="$(detect_fw_backend)"
+
+    if [ -z "$LISTEN_IP" ]; then
+        LISTEN_IP="$(detect_local_ipv4)"
+        [ -n "$LISTEN_IP" ] || fatal "Could not auto-detect server IPv4; specify --listen-ip <ipv4>"
+    fi
+    if [ -z "$PSK" ]; then
+        PSK="$(gen_psk)"
+        info "Auto-generated PSK."
+    fi
+    [[ "$BANDWIDTH_MBPS" =~ ^[0-9]+$ ]] || fatal "Invalid --bandwidth-mbps '$BANDWIDTH_MBPS' (must be integer >= 0)"
+
+    mkdir -p "$CONFIG_DIR"
+    if [ -f "$CONFIG_DIR/server.yaml" ]; then
+        cp "$CONFIG_DIR/server.yaml" "$CONFIG_DIR/server.yaml.bak.$(date +%s)"
+    fi
+
+    cat > "$CONFIG_DIR/server.yaml" <<EOF
+mode: server
+psk: "${PSK}"
+cipher: ${CIPHER}
+listen_addr: "${LISTEN_IP}:${PORT}"
+verify_checksum: true
+pending_limit: 4096
+pending_timeout: 5s
+session_timeout: 120s
+tls:
+  enabled: ${TLS_ENABLED}
+  server_names:
+    - "${SNI}"
+kcp:
+  mode: ${KCP_MODE}
+  mtu: ${MTU}
+  sndwnd: ${WND}
+  rcvwnd: ${WND}
+  data_shards: ${DATA_SHARDS}
+  parity_shards: ${PARITY_SHARDS}
+  bandwidth_mbps: ${BANDWIDTH_MBPS}
+  brutal_max_loss: ${BRUTAL_MAX_LOSS}
+  brutal_burst_kb: ${BRUTAL_BURST_KB}
+EOF
+    chmod 0600 "$CONFIG_DIR/server.yaml"
+
+    cat > "$SERVER_UNIT" <<EOF
+[Unit]
+Description=KCP-over-FakeTCP TLS Proxy Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${INSTALL_BIN} server -c ${CONFIG_DIR}/server.yaml --auto-firewall --firewall-backend ${fw} --stats-interval 60s
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable --now kcp-over-tcp-server
+    sleep 1
+    systemctl is-active --quiet kcp-over-tcp-server || {
+        journalctl -u kcp-over-tcp-server -n 20 --no-pager >&2
+        fatal "kcp-over-tcp-server failed to start."
+    }
+
+    echo ""
+    ok "KCP-over-FakeTCP Server deployed and running!"
+    echo "------------------------------------------------------------------"
+    echo "  Server Addr : ${LISTEN_IP}:${PORT}"
+    echo "  PSK         : ${PSK}"
+    echo "  Cipher      : ${CIPHER}"
+    echo "  TLS 1.3 SNI : ${SNI} (enabled=${TLS_ENABLED})"
+    echo "  KCP / FEC   : mode=${KCP_MODE}, mtu=${MTU}, wnd=${WND}, fec=${DATA_SHARDS}/${PARITY_SHARDS}, bw=${BANDWIDTH_MBPS}Mbps"
+    echo "  Firewall    : ${fw} (--auto-firewall)"
+    echo "  Config      : ${CONFIG_DIR}/server.yaml"
+    echo "------------------------------------------------------------------"
+    echo "Client deploy command:"
+    echo "  sudo ./scripts/deploy.sh client --server ${LISTEN_IP}:${PORT} --psk '${PSK}' --sni ${SNI} --fec ${DATA_SHARDS}/${PARITY_SHARDS} --bandwidth ${BANDWIDTH_MBPS} --stripe ${RECOMMENDED_STRIPE}"
+}
+
+deploy_client() {
+    require_root
+    parse_fec
+    install_binary
+    local fw
+    fw="$(detect_fw_backend)"
+
+    local interactive_wizard="false"
+    if [ -z "$SERVER_ADDR" ]; then
+        if [ "$NON_INTERACTIVE" = "true" ]; then
+            fatal "--server <ip:port> is required in client mode"
+        fi
+        interactive_wizard="true"
+        read -rp "Remote Fake-TCP server (IPv4:Port): " SERVER_ADDR
+    fi
+    if [ -z "$PSK" ]; then
+        if [ "$NON_INTERACTIVE" = "true" ]; then
+            fatal "--psk <secret> is required in client mode"
+        fi
+        interactive_wizard="true"
+        read -rp "Pre-shared key (PSK): " PSK
+    fi
+    [ -n "$SERVER_ADDR" ] || fatal "Server address cannot be empty"
+    [ -n "$PSK" ] || fatal "PSK cannot be empty"
+
+    if [ "$interactive_wizard" = "true" ] && [ "$BANDWIDTH_SET" != "true" ] && [ -t 0 ]; then
+        read -rp "Brutal target bandwidth Mbps (Enter to skip, default: ${BANDWIDTH_MBPS}): " bw_in
+        if [ -n "$bw_in" ]; then
+            BANDWIDTH_MBPS="$bw_in"
+        fi
+    fi
+    if [ "$interactive_wizard" = "true" ] && [ "$STRIPE_SET" != "true" ] && [ -t 0 ]; then
+        read -rp "Single-stream multi-pipe striping (Enter to skip, default: ${STRIPE_CONNS}): " st_in
+        if [ -n "$st_in" ]; then
+            STRIPE_CONNS="$st_in"
+        fi
+    fi
+    [[ "$BANDWIDTH_MBPS" =~ ^[0-9]+$ ]] || fatal "Invalid --bandwidth-mbps '$BANDWIDTH_MBPS' (must be integer >= 0)"
+    [[ "$STRIPE_CONNS" =~ ^[0-9]+$ ]] && [ "$STRIPE_CONNS" -le 8 ] || fatal "Invalid --stripe-conns '$STRIPE_CONNS' (must be 0..8)"
+    local eff_conn_num=1
+    if [ "$STRIPE_CONNS" -gt 1 ]; then
+        eff_conn_num="$STRIPE_CONNS"
+    fi
+
+    if [ -z "$PUBLIC_HOST" ]; then
+        PUBLIC_HOST="$(detect_local_ipv4)"
+        [ -n "$PUBLIC_HOST" ] || PUBLIC_HOST="127.0.0.1"
+    fi
+    if [ -n "$VLESS_PORT" ] && [ -z "$VLESS_UUID" ]; then
+        VLESS_UUID="$(gen_uuid)"
+    fi
+
+    mkdir -p "$CONFIG_DIR"
+    if [ -f "$CONFIG_DIR/client.yaml" ]; then
+        cp "$CONFIG_DIR/client.yaml" "$CONFIG_DIR/client.yaml.bak.$(date +%s)"
+    fi
+
+    {
+        cat <<EOF
+mode: client
+psk: "${PSK}"
+cipher: ${CIPHER}
+verify_checksum: true
+keepalive_interval: 20s
+conn_num: ${eff_conn_num}
+stripe_conns: ${STRIPE_CONNS}
+
+tls:
+  enabled: ${TLS_ENABLED}
+  sni: "${SNI}"
+  alpn: ["h2", "http/1.1"]
+  fingerprint: ${FINGERPRINT}
+
+kcp:
+  mode: ${KCP_MODE}
+  mtu: ${MTU}
+  sndwnd: ${WND}
+  rcvwnd: ${WND}
+  data_shards: ${DATA_SHARDS}
+  parity_shards: ${PARITY_SHARDS}
+  bandwidth_mbps: ${BANDWIDTH_MBPS}
+  brutal_max_loss: ${BRUTAL_MAX_LOSS}
+  brutal_burst_kb: ${BRUTAL_BURST_KB}
+EOF
+        if [ -n "$CLASH_PORT" ]; then
+            cat <<EOF
+
+clash_provider:
+  listen: "0.0.0.0:${CLASH_PORT}"
+  public_host: "${PUBLIC_HOST}"
+EOF
+        fi
+        cat <<EOF
+
+endpoints:
+  - name: "${NODE_NAME}"
+    server_addr: "${SERVER_ADDR}"
+EOF
+        if [ -n "$VLESS_PORT" ]; then
+            cat <<EOF
+    vless:
+      listen: "0.0.0.0:${VLESS_PORT}"
+      uuid: "${VLESS_UUID}"
+EOF
+        fi
+        if [ -n "$SOCKS5_PORT" ]; then
+            cat <<EOF
+    socks5:
+      listen: "0.0.0.0:${SOCKS5_PORT}"
+EOF
+        fi
+        if [ -n "$HTTP_PORT" ]; then
+            cat <<EOF
+    http:
+      listen: "127.0.0.1:${HTTP_PORT}"
+EOF
+        fi
+    } > "$CONFIG_DIR/client.yaml"
+    chmod 0600 "$CONFIG_DIR/client.yaml"
+
+    cat > "$CLIENT_UNIT" <<EOF
+[Unit]
+Description=KCP-over-FakeTCP VLESS/SOCKS5 & OpenClash Gateway Client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${INSTALL_BIN} client -c ${CONFIG_DIR}/client.yaml --auto-firewall --firewall-backend ${fw} --stats-interval 60s
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable --now kcp-over-tcp-client
+    sleep 1
+    systemctl is-active --quiet kcp-over-tcp-client || {
+        journalctl -u kcp-over-tcp-client -n 20 --no-pager >&2
+        fatal "kcp-over-tcp-client failed to start."
+    }
+
+    echo ""
+    ok "KCP-over-FakeTCP Client deployed and running!"
+    echo "------------------------------------------------------------------"
+    echo "  Remote Server : ${SERVER_ADDR}"
+    [ -n "$VLESS_PORT" ]  && echo "  VLESS Inbound : ${PUBLIC_HOST}:${VLESS_PORT} (UUID: ${VLESS_UUID})"
+    [ -n "$SOCKS5_PORT" ] && echo "  SOCKS5 Inbound: ${PUBLIC_HOST}:${SOCKS5_PORT}"
+    [ -n "$HTTP_PORT" ]   && echo "  HTTP Inbound  : http://127.0.0.1:${HTTP_PORT}"
+    [ -n "$CLASH_PORT" ]  && echo "  OpenClash URL : http://${PUBLIC_HOST}:${CLASH_PORT}/proxies.yaml"
+    echo "  Config        : ${CONFIG_DIR}/client.yaml"
+    echo "------------------------------------------------------------------"
+    echo "OpenClash proxy-provider YAML:"
+    "$INSTALL_BIN" clash-provider -c "$CONFIG_DIR/client.yaml" --host "$PUBLIC_HOST"
+}
+
+show_status() {
+    for svc in kcp-over-tcp-server kcp-over-tcp-client; do
+        if systemctl list-unit-files | grep -q "^${svc}.service"; then
+            echo "=== ${svc} ==="
+            systemctl status "$svc" --no-pager -l | head -n 12 || true
+            journalctl -u "$svc" -n 8 --no-pager || true
+        fi
+    done
+    if command -v nft >/dev/null 2>&1; then
+        echo "=== nftables (inet kcp_over_tcp) ==="
+        nft list table inet kcp_over_tcp 2>/dev/null || echo "(not present)"
+    fi
+    if [ -f "$CONFIG_DIR/client.yaml" ] && [ -x "$INSTALL_BIN" ]; then
+        echo "=== OpenClash Provider YAML ==="
+        "$INSTALL_BIN" clash-provider -c "$CONFIG_DIR/client.yaml" || true
+    fi
+}
+
+do_uninstall() {
+    require_root
+    info "Stopping and removing kcp-over-tcp systemd services..."
+    for svc in kcp-over-tcp-server kcp-over-tcp-client; do
+        systemctl disable --now "$svc" 2>/dev/null || true
+    done
+    rm -f "$SERVER_UNIT" "$CLIENT_UNIT"
+    systemctl daemon-reload
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet kcp_over_tcp 2>/dev/null || true
+    fi
+    rm -rf "$CONFIG_DIR"
+    rm -f "$INSTALL_BIN"
+    ok "Uninstalled kcp-over-tcp cleanly."
+}
+
+# Parse CLI arguments
+if [ $# -eq 0 ]; then
+    usage
+    exit 0
+fi
+
+ACTION="$1"
+shift
+
+if [ "$ACTION" = "bench" ]; then
+    bench_script="$(find_bench_script)" || fatal "bench-bandwidth.sh not found next to deploy.sh"
+    exec bash "$bench_script" "$@"
+fi
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --port)           PORT="$2"; shift 2 ;;
+        --listen-ip)      LISTEN_IP="$2"; shift 2 ;;
+        --server)         SERVER_ADDR="$2"; shift 2 ;;
+        --psk)            PSK="$2"; shift 2 ;;
+        --cipher)         CIPHER="$2"; shift 2 ;;
+        --sni)            SNI="$2"; shift 2 ;;
+        --fingerprint)    FINGERPRINT="$2"; shift 2 ;;
+        --no-tls)         TLS_ENABLED="false"; shift ;;
+        --kcp-mode)       KCP_MODE="$2"; shift 2 ;;
+        --mtu)            MTU="$2"; shift 2 ;;
+        --wnd)            WND="$2"; WND_SET="true"; shift 2 ;;
+        --fec)            FEC="$2"; shift 2 ;;
+        --bandwidth-mbps|--bandwidth)
+            if [ "$2" = "auto" ]; then
+                AUTO_BANDWIDTH="true"
+            else
+                BANDWIDTH_MBPS="$2"
+                BANDWIDTH_SET="true"
+            fi
+            shift 2 ;;
+        --auto-bandwidth|--bench-bandwidth) AUTO_BANDWIDTH="true"; shift ;;
+        --bench-detailed) BENCH_DETAILED="true"; shift ;;
+        --no-bench)       SKIP_BENCH="true"; shift ;;
+        --stripe-conns|--stripe)      STRIPE_CONNS="$2"; STRIPE_SET="true"; shift 2 ;;
+        --name)           NODE_NAME="$2"; shift 2 ;;
+        --vless-port)     VLESS_PORT="$2"; shift 2 ;;
+        --uuid)           VLESS_UUID="$2"; shift 2 ;;
+        --socks5-port)    SOCKS5_PORT="$2"; shift 2 ;;
+        --http-port)      HTTP_PORT="$2"; shift 2 ;;
+        --clash-port)     CLASH_PORT="$2"; shift 2 ;;
+        --public-host)    PUBLIC_HOST="$2"; shift 2 ;;
+        --fw-backend)     FW_BACKEND="$2"; shift 2 ;;
+        --binary)         BINARY_PATH="$2"; shift 2 ;;
+        --no-cgo)         NO_CGO="true"; shift ;;
+        --non-interactive) NON_INTERACTIVE="true"; shift ;;
+        -h|--help)        usage; exit 0 ;;
+        *)                fatal "Unknown option: $1 (use --help)" ;;
+    esac
+done
+
+case "$ACTION" in
+    server)      deploy_server ;;
+    client)      deploy_client ;;
+    status)      show_status ;;
+    uninstall)   do_uninstall ;;
+    -h|--help|help) usage ;;
+    *)           fatal "Unknown command: $ACTION (expected server|client|status|uninstall)" ;;
+esac
